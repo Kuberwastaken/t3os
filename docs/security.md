@@ -1,0 +1,133 @@
+# Security
+
+Use t3os on a PC that has nothing else on it. The idea is simple: agents may do
+everything on this machine, so keep everything else off it.
+
+## What agents can do
+
+- They run as your user, and `sudo` needs no password. So each agent can read and
+  change every file on the PC, also the files and logins of the other agents.
+- They can use every account that is signed in on the PC. Give the PC its own
+  tokens with few rights when you can.
+- A web page or a file can contain instructions that trick an agent. On this PC
+  such a trick has the same power as the agent.
+
+Never sign in to your email, your bank or your password manager on this PC.
+
+## Who can reach the PC
+
+| From | What they reach |
+|---|---|
+| Your home network | SSH, with your key only. The name `t3os.local`. Each server that listens on all addresses. |
+| Your tailnet | The same, the agent screens, and T3 Code after you pair it with `--tailscale` |
+| The internet | SSH, with your key only, and Tailscale's own port. Most home routers block these too. |
+
+- **Agent screens** use VNC. They listen on the PC itself and on your tailnet.
+  One password of 8 characters opens all of them. Limit access in your
+  [Tailscale policy](https://tailscale.com/kb/1018/acls) if you share your tailnet.
+- **T3 Code** listens on the PC itself only, until you turn on network access.
+- Password login over SSH is off. Login at the PC's own keyboard is locked, unless
+  you set a password.
+
+### The firewall
+
+Many tools start a web server that listens on all addresses, such as Next.js, Bun or a
+container with `docker run -p`. The firewall refuses new connections to them from the
+internet, over IPv4 and IPv6. It trusts private addresses. In an office or a dorm, that
+includes other people.
+
+The rules are in `/etc/t3os/firewall.nft` on the PC.
+
+- **To open a port to the internet,** add it to `public_tcp`, for example
+  `{ 22, 8080 }`. UDP ports go in `public_udp`. Then run
+  `sudo systemctl reload t3os-firewall`. At home, your router must let the port in too.
+- **To turn the firewall off,** run `sudo systemctl disable --now t3os-firewall`.
+- **To turn it on,** run `sudo systemctl enable --now t3os-firewall`. An update of t3os
+  never does this. If the PC already serves the internet, first add each port that it
+  needs. `sudo ss -tulpn` lists them. If SSH uses another port than 22, add that one too.
+- **If devices on your own network cannot open a port,** they may have public addresses.
+  Add your network to `private4` or `private6`.
+- **Do not use `ufw`.** It does not cover the ports of Docker. If you turn it on, both
+  firewalls must allow a port.
+
+## What the USB stick holds
+
+The stick, the ISO file and the folder `stick/.cache` hold:
+
+- the private SSH host key of the PC
+- your Wi-Fi password and your Tailscale key, if you gave them
+
+Keep them private. Do not upload the ISO. When you no longer need the stick, write
+over it. The same secrets are on the computer that made the stick, in
+`~/.config/t3os/secrets` and `~/t3os/stick/.cache`.
+
+**A reusable Tailscale key on a lost stick opens your tailnet.** Whoever finds it can
+add a machine, until the key expires or you revoke it. Use a key that works once. If
+you need a reusable key for several PCs, revoke it when they are done. The PC deletes
+its own copy after it has joined.
+
+All PCs that you set up from one computer have the same SSH host key. This is how
+`stick/find.sh` knows them. It also means that a person with one of the PCs, or
+with the stick, can pretend to be another one. For separate keys, use another
+`T3OS_HOME` folder for each PC.
+
+## What the PC stores
+
+Logins are plain files in your home folder: Claude Code, Codex, GitHub and T3
+Code. **The disk is not encrypted.** Without a password at start, the PC can
+restart when nobody is there. The price is that a thief can read the disk.
+
+If the setup agent signs in GitHub with `stick/github.sh`, the PC gets a copy of
+the GitHub token from your own computer. If you sign in on the PC itself with
+`gh auth login`, it gets its own token.
+
+## What t3os sends
+
+t3os sends us nothing unless you say yes to it.
+
+- **Reports.** When an agent has a problem with t3os, it can write a report with
+  `t3os feedback`. The agent must show you the whole text and wait for your yes. The
+  rule is an instruction to the agent, not a lock: agents have `sudo` here. A report
+  has the agent's description, which can include log lines, the t3os version, the model
+  of the PC, the kernel, and the names of failed checks. It has no name, address or ID
+  of you or the PC, and the command masks what looks like one. It goes to
+  `ingest.t3.codes`, the server that T3 Code uses. Copies stay in
+  `~/.local/state/t3os/feedback`.
+- **The newest release.** Once a day, when an agent session starts, the PC asks GitHub
+  which release is the newest. GitHub sees the IP address of your network, as with any
+  download. The command also asks when someone runs `t3os info`, `guide` or `update`.
+
+T3 Code, Claude Code, Codex and Chrome have their own rules.
+
+## If you lose the PC or the stick
+
+1. Remove the PC in the [Tailscale admin console](https://login.tailscale.com/admin/machines)
+   and revoke the key that you put on the stick.
+2. Delete its SSH keys in your [GitHub settings](https://github.com/settings/keys).
+   The title is the name of the PC with a date, or `GitHub CLI`.
+3. Revoke "GitHub CLI" in your [GitHub applications](https://github.com/settings/applications).
+   This signs out `gh` on your other computers too.
+4. Revoke the Claude and Codex logins in your account settings, and any API key
+   that was on the PC.
+5. Remove the PC in T3 Code under **Settings → Environments**.
+6. Change your Wi-Fi password if the stick had it.
+
+## What t3os changes in Ubuntu
+
+- It allows unprivileged user namespaces, which Ubuntu blocks. Browsers need them
+  for their own sandbox.
+- It takes the Linux kernel from the next Ubuntu release. Canonical signs it, so
+  Secure Boot can stay on.
+- It adds the package sources of Tailscale, GitHub CLI and Google Chrome, and
+  installs their updates each day.
+- It turns off sleep, runs the processor at full speed, restarts after a kernel
+  crash, prefers IPv4, and removes snap. On a laptop it stops charging at 80%.
+- First boot runs the installers of Claude Code, Codex, T3 Code and some dev
+  tools from their own websites. t3os does not check what is in them.
+
+t3os collects no usage data. Ubuntu and the tools on it have their own rules, for
+example [T3 Code](https://github.com/pingdotgg/t3code/blob/main/docs/user/telemetry.md).
+
+## Report a security problem
+
+See [SECURITY.md](../SECURITY.md).

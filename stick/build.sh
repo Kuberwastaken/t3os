@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# Builds the t3os installer ISO from the Ubuntu 26.04 server ISO.
+#
+#   T3OS_CONFIG=~/.config/t3os/build.env stick/build.sh     build the ISO
+#   stick/build.sh fetch                                    only download the Ubuntu ISO
+#
+# The settings are environment variables. T3OS_CONFIG names a file of them
+# (KEY=value lines, quotes and comments allowed). No shell expansion.
+# Environment variables already set win over the file.
+#   GITHUB_USER or SSH_KEYS_FILE  who may SSH in: the keys on github.com/<user>,
+#                                 or an authorized_keys file. One is required.
+#   T3OS_USER                     login name on the box (default: this user)
+#   T3OS_NAME                     full name (default: T3OS_USER)
+#   T3OS_HOSTNAME                 one fixed name, or
+#   T3OS_HOSTNAME_PREFIX          <prefix>-<last 4 of the MAC> (default: t3os)
+#   T3OS_TIMEZONE                 default: this machine's
+#   T3OS_PASSWORD_HASH            console password, as crypt(3) SHA-512. With
+#                                 none, the console login is locked; SSH and
+#                                 passwordless sudo still work.
+#   T3CODE_CHANNEL                stable (default), nightly, or preview
+#   WIFI_SSID, WIFI_PASS_FILE     Wi-Fi. WIFI_PASS also works, but keep
+#                                 secrets out of command lines.
+#   TS_AUTHKEY_FILE, TS_TAGS      Tailscale: an auth key (tskey-auth-...) or an
+#                                 OAuth client secret (tskey-client-..., needs
+#                                 TS_TAGS, default tag:box). TS_AUTHKEY works too.
+#   T3OS_HOME                     where the box SSH host key lives (default
+#                                 ~/.config/t3os). Every box from this machine
+#                                 gets that one key, so `find.sh` can tell a
+#                                 t3os box from other hosts and a reinstall
+#                                 never changes it.
+#
+# Output: stick/.cache/t3os-<version>-<commit>.iso. It holds the Wi-Fi password,
+# the Tailscale key, and the SSH host key, so keep the stick private. .cache/ stays
+# out of git.
+# EXTRA_CMDLINE adds kernel flags, for example console=ttyS0 for a VM test.
+# Needs xorriso, curl, ssh-keygen, and python3. Works on macOS and Linux.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cache=$here/.cache
+iso_name=ubuntu-26.04-live-server-amd64.iso
+iso_sha256=dec49008a71f6098d0bcfc822021f4d042d5f2db279e4d75bdd981304f1ca5d9
+base=${BASE_ISO:-$cache/$iso_name}
+stage=$cache/stage
+fail() { echo "build: $*" >&2; exit 1; }
+
+# Which t3os this is. Git puts the commit into VERSION when it makes a tarball.
+# In a clone, ask Git. A box without a commit could never say where it came from,
+# so stop when there is none.
+root=$(cd "$here/.." && pwd)
+field_of() { sed -n "s/^$1=//p" "$root/VERSION" 2>/dev/null || true; }
+version=$(field_of version) release_stage=$(field_of stage) commit=$(field_of commit)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $release_stage =~ ^[a-z]*$ ]] || fail "no version in $root/VERSION"
+if [[ $commit =~ ^[0-9a-f]{40}$ ]]; then
+  # All files of a tarball have the same date, so an edited file is newer.
+  changes=$(find "$here" "$root"/{bin,docs,README.md,UPDATING.md} -name .cache -prune -o -type f -newer "$root/VERSION" -print)
+elif prefix=$(git -C "$root" rev-parse --show-prefix 2>/dev/null) && [[ -z $prefix ]]; then
+  commit=$(git -C "$root" rev-parse HEAD)
+  changes=$(git -C "$root" status --porcelain -- stick bin docs README.md UPDATING.md VERSION)
+else
+  fail "cannot tell which commit $root is. Use a release (https://github.com/pingdotgg/t3os/releases) or a Git clone"
+fi
+modified=$([[ -z $changes ]] && echo false || echo true)
+name=t3os-$version${release_stage:+-$release_stage}-${commit:0:7}
+[[ $modified == false ]] || name+=-modified
+out=${OUT_ISO:-$cache/$name.iso}
+
+# check_sha 256|512 reads "<hash>  <file>". Fedora has no shasum, older macOS no sha256sum.
+check_sha() {
+  if command -v shasum >/dev/null; then shasum -a "$1" -c --quiet; else "sha$1sum" -c --quiet; fi
+}
+
+# The Ubuntu ISO, resumable, checked against the hash above, from Ubuntu's signed
+# SHA256SUMS. Ubuntu moves each point release to old-releases after the next ones.
+fetch_iso() {
+  [[ -n ${BASE_ISO:-} ]] && return
+  # Name every missing tool now, not after a 3 GB download.
+  local tool missing=
+  for tool in curl python3 ssh-keygen xorriso; do
+    command -v "$tool" >/dev/null || missing+=" $tool"
+  done
+  [[ -z $missing ]] || fail "install these first:$missing
+  macOS: brew install xorriso        Debian, Ubuntu, WSL: sudo apt install curl xorriso
+  Fedora: sudo dnf install xorriso   Arch: sudo pacman -S libisoburn"
+  mkdir -p "$cache"
+  if [[ -s $base ]] && echo "$iso_sha256  $base" | check_sha 256 2>/dev/null; then return; fi
+  local url=https://releases.ubuntu.com/26.04
+  curl -fsSI -o /dev/null "$url/$iso_name" 2>/dev/null || url=https://old-releases.ubuntu.com/releases/26.04
+  echo "build: downloading $iso_name (about 3 GB)"
+  curl -fL -C - --retry 5 --retry-delay 5 -o "$base.part" "$url/$iso_name"
+  echo "$iso_sha256  $base.part" | check_sha 256 || { rm -f "$base.part"; fail "$iso_name checksum mismatch; run again"; }
+  mv "$base.part" "$base"
+}
+if [[ ${1:-} == fetch ]]; then fetch_iso; echo "build: $base is ready"; exit 0; fi
+
+if [[ -n ${T3OS_CONFIG:-} ]]; then
+  # Parse quotes without running shell commands or expanding $ in SSIDs and hashes.
+  config=$(python3 - "$T3OS_CONFIG" <<'PY'
+import os, shlex, sys
+allowed = {
+    "GITHUB_USER", "SSH_KEYS_FILE", "T3OS_USER", "T3OS_NAME", "T3OS_HOSTNAME",
+    "T3OS_HOSTNAME_PREFIX", "T3OS_TIMEZONE", "T3OS_PASSWORD_HASH", "T3CODE_CHANNEL",
+    "WIFI_SSID", "WIFI_PASS_FILE", "WIFI_PASS", "TS_AUTHKEY_FILE", "TS_AUTHKEY",
+    "TS_TAGS", "T3OS_HOME", "EXTRA_CMDLINE",
+}
+with open(sys.argv[1]) as f:
+    for line_no, line in enumerate(f, 1):
+        try:
+            parts = shlex.split(line, comments=True)
+        except ValueError:
+            sys.exit(f"build: invalid quoting on config line {line_no}")
+        if not parts:
+            continue
+        key, sep, value = parts[0].partition("=")
+        if len(parts) != 1 or not sep or key not in allowed or "\0" in value or "\n" in value:
+            sys.exit(f"build: expected a supported KEY=value on config line {line_no}")
+        if key in os.environ:
+            continue
+        if value and (key.endswith("_FILE") or key == "T3OS_HOME"):
+            if value.startswith(("~/", "$HOME/", "${HOME}/")):
+                value = os.environ["HOME"] + "/" + value.split("/", 1)[1]
+            if not os.path.isabs(value):
+                sys.exit(f"build: use an absolute path for {key} on config line {line_no}")
+        print(f"{key}={value}")
+PY
+  )
+  while IFS= read -r setting; do
+    [[ -z $setting ]] || declare "$setting"
+  done <<<"$config"
+fi
+# Old settings sometimes escaped dollar signs for Bash. Never install a
+# broken console login silently.
+hash_pattern='^\$6\$(rounds=[0-9]+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$'
+[[ -z ${T3OS_PASSWORD_HASH:-} || $T3OS_PASSWORD_HASH =~ $hash_pattern ]] ||
+  fail 'use a SHA-512 crypt hash for T3OS_PASSWORD_HASH with literal $ signs'
+user=${T3OS_USER:-$(id -un)}
+[[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "T3OS_USER '$user' is not a valid Linux user name: use a-z, 0-9, _ and -"
+# The installer stops on these names (its reserved-usernames file).
+case $user in root | admin | backup | games | news | mail | man | list | staff | users | operator | sync | sys | bin | daemon | \
+  audio | video | voice | input | proxy | ftp | ssh | sudo | adm | kvm | maas | render | scanner | fuse | bind | nobody)
+  fail "Ubuntu reserves the user name '$user'; set T3OS_USER to another name" ;;
+esac
+prefix=${T3OS_HOSTNAME_PREFIX:-t3os}
+for n in "$prefix" "${T3OS_HOSTNAME:-ok}"; do
+  [[ $n =~ ^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]] || fail "'$n' is not a valid host name: use a-z, 0-9 and -"
+done
+channel=${T3CODE_CHANNEL:-stable}
+[[ $channel =~ ^(stable|nightly|preview)$ ]] || fail "T3CODE_CHANNEL must be stable, nightly, or preview"
+zone=${T3OS_TIMEZONE:-$(readlink /etc/localtime 2>/dev/null | sed -n 's|.*zoneinfo/||p' || true)}
+zone=${zone:-UTC}
+[[ $zone =~ ^[A-Za-z0-9_+/-]+$ ]] || fail "T3OS_TIMEZONE '$zone' is not a time zone name"
+[[ -z ${WIFI_PASS_FILE:-} ]] || WIFI_PASS=$(cat "$WIFI_PASS_FILE")
+[[ -z ${TS_AUTHKEY_FILE:-} ]] || TS_AUTHKEY=$(tr -d '[:space:]' <"$TS_AUTHKEY_FILE")
+
+fetch_iso
+# The staging area contains the same credentials as the finished stick.
+mkdir -p "$cache"
+chmod 700 "$cache"
+rm -rf "$stage"
+mkdir -p "$stage/t3os/root/usr/local/share/t3os"
+cp -R "$here/root/." "$stage/t3os/root/"
+cp "$here/early.sh" "$here/late.sh" "$stage/t3os/"
+# First boot runs this for the dev tools.
+cp "$here/install-linux-user.sh" "$stage/t3os/root/usr/local/share/t3os/"
+# For the `t3os` command: the doctor, and the guide for a PC that is offline.
+guide=$stage/t3os/root/usr/local/share/t3os/guide
+cp "$root/bin/t3os-doctor" "$stage/t3os/root/usr/local/bin/"
+while read -r _ file _; do
+  file=${file%%#*}
+  mkdir -p "$guide/$(dirname "$file")"
+  cp "$root/$file" "$guide/$file"
+done < <(echo "- docs/guide.txt" && grep -v '^#' "$root/docs/guide.txt")
+# With VERSION, `t3os guide` knows that this copy is the release and needs no download.
+[[ $modified == true ]] || printf 'version=%s\nstage=%s\ncommit=%s\n' "$version" "$release_stage" "$commit" >"$guide/VERSION"
+# These are public system files. cp obeys the umask, and a private mode here
+# hides user units and tools from the login user on the installed box.
+chmod -R u=rwX,go=rX "$stage/t3os/root"
+
+# The setup machine checks this ID over SSH before it sends credentials.
+build_id=$(date -u +%Y%m%d-%H%M%S)
+echo "$build_id" >"$stage/t3os/build-id"
+# The first line of the box's history, see README.md. First boot corrects the time.
+printf '{"time":"%s","kind":"install","version":"%s","stage":"%s","commit":"%s","modified":%s,"build":"%s","by":"installer"}\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$version" "$release_stage" "$commit" "$modified" "$build_id" >"$stage/t3os/history.jsonl"
+release=$(python3 "$here/root/usr/local/lib/t3os/release" "$stage/t3os/history.jsonl")
+echo "build: t3os $release"
+[[ -z $changes ]] || sed 's/^/build: changed: /' <<<"$changes"
+
+# Who may log in over SSH.
+if [[ -n ${SSH_KEYS_FILE:-} ]]; then
+  grep -E '^(ssh-|ecdsa-|sk-)' "$SSH_KEYS_FILE" >"$stage/t3os/authorized_keys" || true
+elif [[ -n ${GITHUB_USER:-} ]]; then
+  curl -fsS "https://github.com/$GITHUB_USER.keys" | awk 'NF { print $1, $2 }' >"$stage/t3os/authorized_keys" || true
+else
+  fail "set GITHUB_USER or SSH_KEYS_FILE, or no one can log in"
+fi
+grep -q . "$stage/t3os/authorized_keys" ||
+  fail "no SSH public keys in ${SSH_KEYS_FILE:-github.com/$GITHUB_USER.keys}. To make a key: ssh-keygen -t ed25519"
+
+# The SSH host key every box from this machine uses (see T3OS_HOME above).
+keys=${T3OS_HOME:-$HOME/.config/t3os}
+if [[ ! -s $keys/ssh_host_ed25519_key ]]; then
+  mkdir -p "$keys" && chmod 700 "$keys"
+  ssh-keygen -q -t ed25519 -N "" -C "t3os box" -f "$keys/ssh_host_ed25519_key"
+fi
+cp "$keys/ssh_host_ed25519_key" "$keys/ssh_host_ed25519_key.pub" "$stage/t3os/"
+
+# Settings the installed box reads from /etc/t3os/settings.
+{
+  echo "T3OS_USER=$user"
+  echo "T3OS_HOSTNAME=${T3OS_HOSTNAME:-}"
+  echo "T3OS_HOSTNAME_PREFIX=$prefix"
+  echo "T3CODE_CHANNEL=$channel"
+  echo "T3OS_LOCK_PASSWORD=$([[ -n ${T3OS_PASSWORD_HASH:-} ]] && echo 0 || echo 1)"
+} >"$stage/t3os/settings"
+# Any valid hash when there is none: late.sh locks the password then.
+hash=${T3OS_PASSWORD_HASH:-'$6$t3oslocked$U93gyTsCzTbERqNO60rU5PnMWUpYILx2cUWJBeZ0wnRII1qW6Hu/beGK8UmDz0ox0xBFgf8hijKHsNDRkk5y9/'}
+python3 - "$here/autoinstall.yaml" "$user" "${T3OS_NAME:-$user}" "$zone" "$hash" \
+  >"$stage/autoinstall.yaml" <<'PY'
+import json, sys
+path, user, name, zone, hash = sys.argv[1:]
+text = open(path).read()
+for k, v in {"@USER@": user, "@NAME@": json.dumps(name), "@TIMEZONE@": zone, "@PASSWORD_HASH@": json.dumps(hash)}.items():
+    text = text.replace(k, v)
+print(text, end="")
+PY
+
+if [[ -n ${WIFI_SSID:-} ]]; then
+  # JSON strings are valid YAML, so json.dumps quotes the SSID and password.
+  # Apple devices type ’ for ', and routers keep it, so list both spellings.
+  python3 - "$WIFI_SSID" 3<<<"${WIFI_PASS:?WIFI_PASS_FILE is required with WIFI_SSID}" \
+    >"$stage/t3os/wifi.yaml" <<'PY'
+import json, sys
+ssid, password = sys.argv[1], open(3).read().rstrip("\n")
+names = dict.fromkeys([ssid, ssid.replace("'", "’"), ssid.replace("’", "'")])
+# A name has at most 32 bytes, and ’ takes three. One name that is too long would
+# make the PC refuse all of its Wi-Fi settings.
+names = [name for name in names if len(name.encode()) <= 32] or sys.exit("build: WIFI_SSID is longer than 32 bytes")
+print("      access-points:")
+for name in names:
+    print(f"        {json.dumps(name, ensure_ascii=False)}:")
+    print(f"          password: {json.dumps(password)}")
+PY
+fi
+# An OAuth secret needs tags and the flags that make its node permanent and
+# preapproved. A plain auth key joins as the key's owner, with tags only if set.
+if [[ -n ${TS_AUTHKEY:-} ]]; then
+  key=$TS_AUTHKEY
+  tags=${TS_TAGS:-}
+  if [[ $key == tskey-client-* ]]; then
+    key="$key?ephemeral=false&preauthorized=true"
+    tags=${tags:-tag:box}
+  fi
+  printf '%s\n' "$key" >"$stage/t3os/tailscale-authkey"
+  printf '%s\n' "$tags" >"$stage/t3os/tailscale-tags"
+fi
+
+# The newest kernel from Ubuntu 26.10 (Linux 7.3), for new drivers such as the
+# MT7902 Wi-Fi. Canonical signs it, so Secure Boot works. late.sh installs it,
+# so a box whose only network is such a card still gets online at first boot.
+# Keep this until 26.04's HWE-edge kernel reaches 7.3.
+archive=https://archive.ubuntu.com/ubuntu
+# Package index for one suite and component, cached as $cache/<suite>-<component>-Packages.
+packages() {
+  index=$cache/$1-$2-Packages
+  curl -fsS "$archive/dists/$1/$2/binary-amd64/Packages.gz" | gzip -dc >"$index"
+}
+field() { awk -v RS= -v p="$1" '$0 ~ "(^|\n)Package: " p "\n"' "$index" | sed -n "s/^$2: //p" | head -n 1; }
+# Downloads a package from the current index into the stick's debs/, checked against the index.
+fetch() {
+  local path file
+  path=$(field "$1" Filename)
+  file=$cache/debs/$(basename "$path")
+  [[ -s $file ]] || { curl -fsS -o "$file.part" "$archive/$path" && mv "$file.part" "$file"; }
+  echo "$(field "$1" SHA512)  $file" | check_sha 512
+  cp "$file" "$stage/t3os/debs/"
+}
+mkdir -p "$cache/debs" "$stage/t3os/debs"
+# From -updates: the release-day 7.3.0-9 panics when an MT7925 Wi-Fi card resets.
+packages stonking-updates main
+# The image, its modules, and every linux-main-modules-* package (zfs,
+# v4l2loopback, ...), which the modules package depends on.
+kernel=$(field linux-image-generic Depends | tr ',' '\n' |
+  grep -oE 'linux-(image|modules|main-modules-[a-z0-9]+)-[0-9][^ ]*')
+for pkg in $kernel; do fetch "$pkg"; done
+[[ $kernel == *linux-image-* && $kernel == *linux-modules-* ]] ||
+  { echo "build: no kernel image or modules in linux-image-generic" >&2; exit 1; }
+
+# The menu starts the install by itself only when the internal disks are empty.
+title=${release/ (/, }
+python3 - "$here/grub.cfg" "${EXTRA_CMDLINE:-}" "${title%)}" >"$stage/grub.cfg" <<'PY'
+import sys
+print(open(sys.argv[1]).read().replace("@EXTRA_CMDLINE@", sys.argv[2]).replace("@RELEASE@", sys.argv[3]), end="")
+PY
+
+# Keep one ISO, so flash.sh cannot write an old one. Each is 3 GB and has secrets.
+[[ -n ${OUT_ISO:-} ]] || rm -f "$cache"/t3os*.iso
+rm -f "$out"
+umask 077
+xorriso -indev "$base" -outdev "$out" \
+  -map "$stage/autoinstall.yaml" /autoinstall.yaml \
+  -map "$stage/t3os" /t3os \
+  -map "$stage/grub.cfg" /boot/grub/grub.cfg \
+  -boot_image any replay
+echo "built $out: t3os $release (build $build_id)"

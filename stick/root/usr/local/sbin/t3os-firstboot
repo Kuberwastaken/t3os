@@ -1,0 +1,279 @@
+#!/bin/bash
+# t3os first boot, run as root by t3os-firstboot.service. Sets up storage,
+# names the box, joins Tailscale, and installs the dev tools. Each step leaves a stamp in
+# /var/lib/t3os, so a retry after a failure or a power cut skips finished steps.
+# The console login screen shows the current step, and the last error line when
+# a step fails. Log: journalctl -u t3os-firstboot, and /var/lib/t3os/<step>.log
+set -Eeuo pipefail
+export DEBIAN_FRONTEND=noninteractive
+state=/var/lib/t3os
+# T3OS_USER, T3OS_HOSTNAME, T3OS_HOSTNAME_PREFIX, T3CODE_CHANNEL (from build.sh).
+. /etc/t3os/settings
+user=$T3OS_USER
+current=start
+mkdir -p "$state"
+# confold: keep our /etc/issue and other edited config files without a prompt.
+apt=(apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef
+  -o Dpkg::Options::=--force-confold)
+
+finished=() # the steps that are done, for the login screen
+status() {
+  /usr/local/lib/t3os/console "$1" "${finished[@]}"
+  agetty --reload 2>/dev/null || true
+  echo "t3os: $1"
+}
+last_line() { tail -n 1 "$state/$1.log" 2>/dev/null | cut -c1-160; }
+# Not in the subshell of a step: its text would be the last line of the step's log.
+trap '((BASH_SUBSHELL)) || status "$current failed, retrying in 20 s: $(last_line "$current")"' ERR
+
+step() {
+  current=$1
+  if [[ ! -e $state/$1.done ]]; then
+    status "$2"
+    "$1" 2>&1 | tee "$state/$1.log"
+    sync # a power cut must not keep the stamp and lose the work
+    touch "$state/$1.done"
+  fi
+  finished+=("${2% (*)}")
+}
+
+# For a step that later steps do not need. One blocked website must not stop the
+# rest, so a failure counts only at the end.
+failed=()
+try_step() {
+  step "$@" & # `if step` would turn off `set -e` in the step
+  if wait $!; then finished+=("${2% (*)}"); else failed+=("$1"); fi
+}
+
+# Use the same tools during setup and in plain SSH commands.
+tool_path='export PATH="$HOME/.local/bin:$HOME/.local/share/vite-plus/bin:$HOME/.local/share/pnpm/bin:$HOME/.bun/bin:$HOME/.opencode/bin:$HOME/.vite-plus/bin:$PATH"'
+
+# pipefail makes a failed download in `curl | sh` fail the step.
+as_user() {
+  runuser -l "$user" -c "set -o pipefail; export XDG_RUNTIME_DIR=/run/user/$(id -u "$user"); $tool_path; $1"
+}
+
+# T3OS_HOSTNAME, else <prefix>-<last 4 hex of the MAC>, from the first built-in
+# Ethernet port, else Wi-Fi, else a USB adapter (enx*), which can move to another
+# box. With no network card yet, use the machine ID.
+name() {
+  local nic mac host=$T3OS_HOSTNAME
+  if [[ -z $host ]]; then
+    nic=$(ls /sys/class/net | grep -m 1 -E '^e(n[^x]|th)' || ls /sys/class/net | grep -m 1 '^wl' ||
+      ls /sys/class/net | grep -m 1 '^enx' || true)
+    mac=$(tr -d : 2>/dev/null <"/sys/class/net/$nic/address" || cat /etc/machine-id)
+    host=$T3OS_HOSTNAME_PREFIX-${mac: -4}
+  fi
+  hostnamectl set-hostname "$host"
+  # No console password unless the build set one. Here, not in late.sh:
+  # cloud-init sets the installer's password at first boot.
+  [[ $T3OS_LOCK_PASSWORD == 0 ]] || passwd -l "$user"
+  sed -i '/^127\.0\.1\.1 /d' /etc/hosts
+  echo "127.0.1.1 $host" >>/etc/hosts
+}
+
+. /usr/local/lib/t3os/storage.sh
+
+# Chrony can take a long time or fail (one PC was 7 hours fast). A failed check
+# does not stop setup.
+check_clock() {
+  timeout 30 python3 /usr/local/lib/t3os/clock.py || echo "t3os: time check failed, continuing"
+}
+
+# Any HTTPS answer will do, also an error page. Some networks block Tailscale.
+online() {
+  until curl -sS -o /dev/null --max-time 10 https://pkgs.tailscale.com ||
+    curl -sS -o /dev/null --max-time 10 https://archive.ubuntu.com; do
+    if ls /sys/class/net | grep -qE '^(e|wl)'; then
+      status "waiting for internet (Wi-Fi or Ethernet)"
+    else
+      status "waiting for internet: no network card found. Plug in a USB Ethernet adapter"
+    fi
+    # A very wrong clock makes curl reject valid certificates.
+    check_clock
+    sleep 5
+  done
+  check_clock
+}
+
+# The installer has no network, so its clock can be weeks wrong. Until now the first
+# line of the history had the time of the build. Set it, then let the file only
+# grow. The -a is for a retry.
+record() {
+  chattr -a "$state/history.jsonl" || true
+  sed -i "1s/\"time\":\"[^\"]*\"/\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"/" "$state/history.jsonl"
+  chattr +a "$state/history.jsonl" || true
+}
+
+# avahi first, so the box is <name>.local on the LAN even before Tailscale.
+# The join itself runs in t3os-tailscale.service, which retries until it works,
+# so a failed join does not block the rest of first boot.
+tailscale_join() {
+  "${apt[@]}" update
+  "${apt[@]}" install avahi-daemon
+  curl -fsSL https://tailscale.com/install.sh | sh
+  # The user runs `tailscale serve` for `t3 pair --tailscale` and the screens.
+  tailscale set --operator="$user"
+  systemctl enable t3os-tailscale.service
+  systemctl start --no-block t3os-tailscale.service
+}
+
+packages() {
+  # kdump holds 512 MB of RAM for crash dumps that nobody reads.
+  "${apt[@]}" purge --auto-remove snapd kdump-tools
+  update-grub
+  printf 'Package: snapd\nPin: release a=*\nPin-Priority: -10\n' >/etc/apt/preferences.d/no-snapd
+  # GitHub CLI from GitHub's own repo. Ubuntu's gh lags behind, but it will do on a
+  # network that blocks GitHub's.
+  install -d -m 755 /etc/apt/keyrings
+  if curl -fsSL -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    https://cli.github.com/packages/githubcli-archive-keyring.gpg; then
+    echo 'deb [signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main' \
+      >/etc/apt/sources.list.d/github-cli.list
+  fi
+  "${apt[@]}" update
+  "${apt[@]}" full-upgrade
+  # Common dev tools, avahi for <name>.local, and iw for the Wi-Fi
+  # power-saving hook. ffmpeg from here skips a GitHub binary download in
+  # install-linux-user.sh, which has failed before.
+  "${apt[@]}" install git gh git-lfs curl wget jq ripgrep fd-find tmux btop \
+    build-essential python3 python3-venv python3-pip unzip bc file bsdextrautils \
+    dnsutils time xvfb xauth hyperfine imagemagick sqlite3 golang-go avahi-daemon \
+    iw python-is-python3 python3-pil ffmpeg
+  # The newest Canonical-signed kernel for 26.04 (Secure Boot keeps working).
+  # t3os-kernel.sources takes it from 26.10 (Linux 7.3), so the bundled kernel
+  # and drivers such as the MT7902 Wi-Fi get updates. Image only: the
+  # linux-generic metapackage wants 26.10 headers, which the pin keeps out.
+  "${apt[@]}" install linux-image-generic-hwe-26.04-edge
+  ln -sf /usr/bin/fdfind /usr/local/bin/fd
+  # Wi-Fi connected before iw existed, so the dispatcher hook could not run.
+  # `if`, not `&&`: with no Wi-Fi card the test is false, and as the last
+  # command it would fail the step.
+  for dev in /sys/class/net/wl*; do
+    if [[ -e $dev ]]; then iw dev "${dev##*/}" set power_save off; fi
+  done
+}
+
+# A PATH and a user manager for the login user. The steps after this need both.
+prepare_user() {
+  # Ubuntu's .bashrc returns early for non-interactive shells.
+  local rc=/home/$user/.bashrc
+  runuser -u "$user" -- grep -Fxq "$tool_path" "$rc" ||
+    runuser -u "$user" -- sed -i "1i $tool_path" "$rc"
+  loginctl enable-linger "$user"
+  until [[ -d /run/user/$(id -u "$user") ]]; do sleep 1; done
+}
+
+# Each of these is its own step, so a retry does not download the others again.
+# claude.ai/install.sh redirects here. claude.ai blocks some datacenter IPs.
+claude() { as_user 'curl -fsSL https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s latest'; }
+
+codex() { as_user 'curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh'; }
+
+# The T3 Code server, as a user service.
+t3code() {
+  as_user 'systemctl --user daemon-reload && systemctl --user enable --now t3os-update-agents.timer'
+  as_user "curl -fsSL https://t3.codes/install.sh | T3CODE_CHANNEL=$T3CODE_CHANNEL sh"
+  # Sleep is already masked on stick installs. A headless session cannot
+  # acquire logind's inhibitor. Preserve settings on a retry.
+  as_user 'mkdir -p ~/.t3/userdata && if [ ! -e ~/.t3/userdata/settings.json ]; then
+    (umask 077 && echo "{\"keepAwakeWhileAgentsWork\":false}" >~/.t3/userdata/settings.json)
+  fi'
+  as_user 't3 service install'
+}
+
+# Give each download one retry. Leave SSH and the desktop usable if it fails.
+try_tool_install() {
+  as_user "$1" && return 0
+  echo "t3os: retrying $2 in 10 s"
+  sleep 10
+  as_user "$1" || echo "t3os: $2 failed"
+}
+
+tools() {
+  # Get Node and npx before an optional GitHub release can stop the tool list.
+  try_tool_install 'command -v vp >/dev/null || curl -fsSL https://vite.plus | bash' 'Vite+'
+  try_tool_install 'command -v uv >/dev/null || curl -fsSL https://astral.sh/uv/install.sh | UV_NO_MODIFY_PATH=1 sh' 'uv'
+  try_tool_install 'bash /usr/local/share/t3os/install-linux-user.sh' 'user tools'
+  try_tool_install 'npx -y playwright@latest install-deps chromium' 'Playwright dependencies'
+}
+
+# The agent screen: Xvnc on :99, Chrome, and the desktop MCP server.
+desktop() { /usr/local/sbin/t3os-desktop-setup; }
+
+# A power cut during a package install leaves dpkg half done, and then every
+# apt-get install fails. Repair that at every start.
+repair_packages() {
+  local sources packages
+  dpkg --force-confdef --force-confold --configure -a || true
+  # A package that was being unpacked must be installed again, with all others
+  # from its source, because they need each other's exact version.
+  sources=$(dpkg-query -W -f '${db:Status-Eflag} ${source:Package}\n' |
+    awk '$1 == "reinstreq" { print $2 }' | sort -u | paste -sd' ')
+  if [[ -n $sources ]]; then
+    packages=$(dpkg-query -W -f '${source:Package} ${db:Status-Want} ${binary:Package}\n' |
+      awk -v list="$sources" 'BEGIN { split(list, s, " "); for (i in s) want[s[i]] } $1 in want && $2 == "install" { print $3 }')
+    # shellcheck disable=SC2086 # a list
+    "${apt[@]}" --reinstall install $packages || true
+  fi
+  "${apt[@]}" --fix-broken install || true
+}
+
+# apt's daily jobs can hold the package lock for minutes on a fresh box.
+# Pause them until first boot is done.
+systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service || true
+# Linux keeps new files in memory for up to 30 seconds. A power cut then left files of
+# package scripts empty, such as the list of certificates. Until the restart at the end,
+# write them within 2 seconds.
+sysctl -q vm.dirty_expire_centisecs=100 vm.dirty_writeback_centisecs=100
+current=repair_packages
+repair_packages
+
+step storage "setting up swap, T3 Code and /home"
+step name "setting the hostname"
+current=online
+online
+step record "recording the version"
+try_step tailscale_join "installing Tailscale"
+# A power cut between two parts of systemd breaks the system for good.
+step packages "installing packages (5 to 20 minutes, do not turn the PC off)"
+current=prepare_user
+prepare_user
+try_step claude "installing Claude Code"
+try_step codex "installing Codex"
+try_step t3code "installing T3 Code"
+try_step tools "installing dev tools (slow)"
+try_step desktop "installing the agent screen"
+# Try the failed steps again for 10 minutes. Then finish without them. Not a number of
+# tries: a firewall that drops packets makes each try minutes long.
+[[ -e $state/retry ]] || touch "$state/retry"
+if ((${#failed[@]})) && [[ -z $(find "$state/retry" -mmin +10) ]]; then
+  status "${failed[*]} failed, retrying in 20 s: $(last_line "${failed[0]}")"
+  exit 1
+fi
+rm "$state/retry"
+touch "$state/done"
+finished=()
+# The packages of first boot take about 2 GB of the root volume.
+apt-get clean || true
+rm -f /var/cache/t3os/*.deb
+systemctl start apt-daily.timer apt-daily-upgrade.timer || true
+ts=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+# late.sh writes the tags file only when the stick had a key. _SYSTEMD_UNIT leaves out the
+# lines of systemd, which do not say why.
+if [[ -z $ts && -e /etc/t3os/tailscale-tags ]]; then
+  ts="(Tailscale not joined: $(journalctl _SYSTEMD_UNIT=t3os-tailscale.service -n 1 -o cat 2>/dev/null | cut -c1-100))"
+elif [[ -z $ts ]]; then
+  ts="(no Tailscale key on the stick: local network only)"
+fi
+if ((${#failed[@]})); then
+  status "incomplete, ${failed[*]} failed (see $state/${failed[0]}.log): ssh $user@$(hostname) $ts"
+elif grep -q '^t3os: .* failed$' "$state/tools.log"; then
+  status "dev tools incomplete (see $state/tools.log): ssh $user@$(hostname) $ts"
+else
+  status "ready: ssh $user@$(hostname) $ts"
+fi
+# Always reboot once: the new kernels, the RAM that kdump held, and the user's new
+# GPU groups (for the agent screen) all take effect only after a reboot. The
+# done stamp keeps this unit from running again.
+systemctl reboot

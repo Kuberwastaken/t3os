@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question, idea, or hardware report
+    url: https://github.com/pingdotgg/t3os/discussions
+    about: Ask here, or say which PC works for you.
+  - name: Problem in T3 Code itself
+    url: https://github.com/pingdotgg/t3code/issues
+    about: The app, threads and pairing are in the T3 Code repo.

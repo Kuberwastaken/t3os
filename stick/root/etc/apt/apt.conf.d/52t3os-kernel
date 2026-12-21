@@ -1,0 +1,2 @@
+// Let unattended-upgrades install security updates for the pinned kernel.
+Unattended-Upgrade::Allowed-Origins:: "Ubuntu:stonking-security";

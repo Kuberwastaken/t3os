@@ -1,0 +1,150 @@
+"""Tests for the look and the small scripts of the agent screens.
+Run: python3 -m unittest discover tests"""
+
+import importlib.machinery
+import importlib.util
+import io
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+STICK = Path(__file__).resolve().parents[1] / "stick"
+ROOT = STICK / "root"
+SIZE = "1440x900"
+
+
+def load_space():
+    path = str(ROOT / "usr/local/bin/t3os-space")
+    loader = importlib.machinery.SourceFileLoader("t3os_space", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("t3os_space", loader))
+    sys.dont_write_bytecode, before = True, sys.dont_write_bytecode
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
+    return module
+
+
+class DesktopTests(unittest.TestCase):
+    def test_every_file_has_the_same_screen_size(self):
+        for name in ("root/etc/systemd/user/t3os-display.service", "root/usr/local/bin/t3os-space",
+                     "root/usr/local/lib/t3os/panel", "root/usr/local/lib/t3os/desktop_mcp.py", "desktop.sh"):
+            with self.subTest(name=name):
+                text = (STICK / name).read_text()
+                self.assertIn(SIZE, text)
+                # desktop.sh names the size from before 0.0.1 once, to find the old picture.
+                self.assertEqual(set(re.findall(r"\b\d{4}x\d{3,4}\b", text)) - {SIZE},
+                                 {"1280x800"} if name == "desktop.sh" else set())
+        header = (ROOT / "usr/local/share/t3os/desktop.png").read_bytes()[16:24]
+        self.assertEqual("%dx%d" % struct.unpack(">II", header), SIZE)
+
+    def test_the_bar_and_the_windows_mark_the_active_one_with_the_same_colors(self):
+        bar = (ROOT / "etc/xdg/t3os/tint2rc").read_text()
+        theme = (ROOT / "usr/local/share/themes/t3os/openbox-3/themerc").read_text()
+        for key in ("window.active.title.separator.color", "window.active.title.bg.color"):
+            color = re.search(rf"^{re.escape(key)}: (#\w{{6}})$", theme, re.M).group(1)
+            self.assertIn(f"= {color} 100", bar)
+
+    def test_each_font_has_its_license(self):
+        fonts = ROOT / "usr/local/share/fonts/t3os"
+        for font in fonts.glob("*.ttf"):
+            text = (fonts / f"OFL-{font.stem.split('-')[0]}.txt").read_text()
+            self.assertIn("SIL OPEN FONT LICENSE", text)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "t3os-space runs only on the box, which has Python 3.14")
+    def test_the_menu_lists_the_screens_and_works_without_the_daemon(self):
+        space = load_space()
+        for live, first in (({"1": "Claude · a&b"}, "1  Claude · a&b"), (OSError(), "None right now")):
+            with self.subTest(first=first), io.StringIO() as out, redirect_stdout(out), \
+                    mock.patch.object(sys, "argv", ["t3os-space", "menu"]), \
+                    mock.patch.object(space, "live", side_effect=[live]):
+                space.main()
+                labels = [i.get("label") for i in ET.fromstring(out.getvalue()).iter("item")]
+                self.assertEqual(labels, [first, "Browser", "Terminal"])
+
+    def test_chrome_fills_the_screen_unless_the_caller_sets_a_size(self):
+        script = (ROOT / "usr/local/bin/google-chrome").read_text().replace("exec /usr/bin/google-chrome-stable", "echo")
+        def run(*args, display=":101"):
+            env = {"PATH": "/usr/bin:/bin", **({"DISPLAY": display} if display else {})}
+            return subprocess.run(["sh", "-c", script, "google-chrome", *args], env=env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        self.assertEqual(run("http://a/"), "--start-maximized http://a/")
+        for args in (["--window-size=860,770", "x"], ["--headless=new", "x"], ["--kiosk"], ["--start-fullscreen"]):
+            self.assertEqual(run(*args), " ".join(args))
+        self.assertEqual(run("x", display=None), "x")
+
+    def test_setup_does_not_take_our_chrome_wrapper_for_chrome(self):
+        setup = (ROOT / "usr/local/sbin/t3os-desktop-setup").read_text()
+        self.assertNotRegex(setup, r"command -v google-chrome\b(?!-stable)")
+
+    def test_the_login_screen_has_plain_lines_for_programs(self):
+        script = (ROOT / "usr/local/lib/t3os/console").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            script = script.replace("/etc/issue", f"{tmp}/issue") \
+                .replace("/usr/local/lib/t3os/release", "echo 'Alpha Release 0.0.1 (abcdef0)'")
+            subprocess.run(["bash", "-c", script, "console", "ready: ssh a@b", "installing x"], check=True)
+            issue = Path(tmp, "issue").read_text()
+        self.assertEqual(re.findall(r"^t3os .*$", issue, re.M), ["t3os Alpha Release 0.0.1 (abcdef0)"])
+        self.assertEqual(re.findall(r"^  t3os: .*$", issue, re.M), ["  t3os: ready: ssh a@b"])
+        self.assertIn("Ubuntu 26.04 \\n (\\l)\n", issue)
+        self.assertIn("■ installing x", issue)
+        # The console font of the box has these two and no half blocks.
+        self.assertEqual({c for c in issue if ord(c) > 126}, {"█", "■"})
+
+
+@unittest.skipIf(sys.version_info < (3, 10), "t3os-space runs only on the box, which has Python 3.14")
+class SpaceDaemonTests(unittest.TestCase):
+    """The bookkeeping of the daemon, with no systemd, X server or process scan."""
+
+    def setUp(self):
+        self.space = space = load_space()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.by_key = self.home / "by-key"
+        mocks = mock.patch.multiple(space, DIR=tmp.name, SOCK=f"{tmp.name}/ctl.sock", BY_KEY=str(self.by_key),
+                                    HOME=tmp.name, sweep=mock.DEFAULT, in_space=mock.DEFAULT, subprocess=mock.DEFAULT,
+                                    time=mock.DEFAULT)
+        self.mocks = mocks.start()
+        self.addCleanup(mocks.stop)
+
+    def test_a_screen_that_fails_to_start_frees_its_number(self):
+        spaces = self.space.Spaces()
+        self.mocks["in_space"].side_effect = [None, OSError("systemd is busy")] * (self.space.MAX + 1)
+        for _ in range(self.space.MAX + 1):
+            with self.assertRaisesRegex(OSError, "busy"):
+                spaces.create("Claude", "session")
+        self.assertEqual(spaces.live, {})
+
+    def test_closing_an_old_screen_keeps_the_new_one_of_the_same_session(self):
+        spaces = self.space.Spaces()
+        old, new = spaces.create("Claude", "session"), spaces.create("Claude", "session")
+        spaces.destroy(old)
+        self.assertEqual((self.by_key / "session").read_text(), f":{100 + new}\n")
+        spaces.destroy(new)
+        self.assertEqual(list(self.by_key.iterdir()), [])
+
+    def test_the_daemon_starts_after_a_power_cut_and_forgets_only_its_old_screens(self):
+        self.by_key.mkdir()
+        (self.by_key / "cut").touch()  # the power went before the text was on the disk
+        (self.by_key / "session").write_text(":103\n")
+        chrome = self.home / ".cache/t3os/spaces/3/chrome"
+        chrome.mkdir(parents=True)
+        with mock.patch.object(self.space, "Server") as server, mock.patch.object(self.space.os, "chmod"):
+            self.space.daemon()
+        server.return_value.__enter__.return_value.serve_forever.assert_called_once()
+        # Not :101 to :140, because tests that run under xvfb-run use those too.
+        self.mocks["sweep"].assert_called_once_with(3, "session")
+        self.assertEqual(list(self.by_key.iterdir()), [])
+        self.assertFalse(chrome.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

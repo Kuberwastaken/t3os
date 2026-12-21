@@ -1,0 +1,281 @@
+"""Exercise installer disk checks and allocation with simulated devices."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+STICK = Path(__file__).resolve().parents[1] / "stick"
+GUARD = (STICK / "early.sh").read_text().replace("/proc/cmdline", "/dev/stdin") \
+    .replace("/autoinstall.yaml", '"$answers"').replace("/sys/block", "$sys")
+# $full is the disk with data, and $layout says what is on it.
+PROBES = r"""
+udevadm() { :; }
+findmnt() { echo /dev/sda1; }
+lsblk() {
+    case "$1 $2" in
+        "-dno PKNAME") echo sda ;;
+        "-dno SIZE,MODEL") echo "  1T Disk" ;;
+        "-dbnro NAME,TYPE,SIZE,ROTA,TRAN") echo "$disks" ;;
+        "-nro NAME") echo "${3#/dev/}"; if [ "$3 $layout" = "/dev/$full partitions" ]; then echo "${full}1"; fi ;;
+        *) exit 2 ;;
+    esac
+}
+wipefs() {
+    case "$5 $layout" in
+        "/dev/$full unreadable") return 1 ;;
+        "/dev/$full filesystem") echo xfs ;;
+    esac
+}
+"""
+STICK_DISK = "sda disk 8000000000 1 usb"
+NVME = "nvme0n1 disk 512000000000 0 nvme"
+SSD = "sdb disk 1000000000000 0 sata"
+HARD_DISK = "sdc disk 4000000000000 1 sata"
+USB_SSD = "sdd disk 2000000000000 0 usb"
+
+
+class DiskGuardTests(unittest.TestCase):
+    def install(self, *disks, flag="t3os.auto", full="", layout="partitions"):
+        """The disk that early.sh gives to the installer, or its message when it stops."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp, "autoinstall.yaml")
+            shutil.copy(STICK / "autoinstall.yaml", config)
+            card = Path(tmp, "mmcblk1/device")
+            card.mkdir(parents=True)
+            (card / "type").write_text("SD\n")
+            result = subprocess.run(
+                ["sh", "-c", PROBES + GUARD], input=f"autoinstall {flag} ---\n", text=True, capture_output=True,
+                env={"disks": "\n".join((STICK_DISK, *disks)), "full": full, "layout": layout,
+                     "answers": str(config), "sys": tmp, "PATH": os.environ["PATH"]})
+            before, after = (path.read_text() for path in (STICK / "autoinstall.yaml", config))
+            if result.returncode:
+                self.assertEqual(after, before, "stopped, but the installer has a disk")
+                return result.stderr
+            disk = result.stdout.split("installing on /dev/")[1].split()[0]
+            self.assertEqual(after, before.replace("@DISK@", f"/dev/{disk}"))
+            return disk
+
+    def test_unattended_install_requires_blank_disks(self):
+        self.assertEqual(self.install(NVME), "nvme0n1")
+        for layout in ("partitions", "filesystem", "unreadable"):
+            for full in ("nvme0n1", "sdc"):  # also a disk that the install would not use
+                with self.subTest(layout=layout, full=full):
+                    self.assertNotIn(self.install(NVME, HARD_DISK, full=full, layout=layout), ("nvme0n1", "sdc"))
+
+    def test_only_erase_entry_bypasses_the_guard(self):
+        commands = [line for line in (STICK / "grub.cfg").read_text().splitlines()
+                    if line.strip().startswith("linux ")]
+        self.assertEqual([self.install(NVME, full="nvme0n1", flag=cmd) == "nvme0n1" for cmd in commands], [False, True])
+        self.assertNotEqual(self.install(NVME, full="nvme0n1", flag=""), "nvme0n1")
+
+    def test_a_stop_says_what_to_do(self):
+        message = self.install(NVME, full="nvme0n1")
+        self.assertIn("/dev/nvme0n1 (1T Disk) is not empty. Nothing was erased.", message)
+        self.assertIn("remove the USB drive", message)
+        self.assertIn("To erase it and install", message)
+
+    def test_erase_stops_and_names_the_disks_when_there_is_more_than_one(self):
+        for flag in ("t3os.auto", "t3os.erase"):
+            message = self.install(NVME, HARD_DISK, USB_SSD, full="sdc", flag=flag)
+            self.assertIn("t3os: /dev/nvme0n1 (1T Disk)\nt3os: /dev/sdc (1T Disk)\nt3os: Disconnect", message)
+            self.assertNotIn("sdd", message)  # a USB drive is not in the way
+        self.assertEqual(self.install(NVME, USB_SSD, full="nvme0n1", flag="t3os.erase"), "nvme0n1")
+
+    def test_takes_the_largest_internal_ssd_or_else_the_largest_disk(self):
+        card, emmc = "mmcblk1 disk 256000000000 0 mmc", "mmcblk0 disk 62000000000 0 mmc"
+        tiny = ("fd0 disk 4096 1", "sde disk 0 1", "mmcblk0boot0 disk 4194304 0 mmc")
+        cache, small = "sdf disk 32000000000 0 sata", "sdg disk 16000000000 0 sata"
+        for disks, pick in (((NVME, SSD, HARD_DISK, USB_SSD), "sdb"), ((HARD_DISK, USB_SSD, card), "sdc"),
+                            ((emmc, card, *tiny), "mmcblk0"), ((cache, HARD_DISK), "sdc"), ((small, cache), "sdf")):
+            with self.subTest(pick=pick):
+                self.assertEqual(self.install(*disks), pick)
+        for flag in ("t3os.auto", "t3os.erase"):
+            self.assertIn("No internal disk found.", self.install(USB_SSD, card, *tiny, flag=flag))
+            self.assertIn("/dev/sdg (1T Disk) is too small.", self.install(USB_SSD, small, flag=flag))
+
+    def test_data_on_a_usb_drive_does_not_stop_the_install(self):
+        self.assertEqual(self.install(NVME, USB_SSD, full="sdd"), "nvme0n1")
+
+
+class StageTests(unittest.TestCase):
+    def test_private_umask_keeps_system_files_public_and_credentials_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            stick, bin_dir = tmp / "stick", tmp / "path"
+            shutil.copytree(STICK, stick, ignore=shutil.ignore_patterns(".cache"))
+            (tmp / "VERSION").write_text(f"version=0.0.1\nstage=alpha\ncommit={'a' * 40}\n")
+            for name in ("bin", "docs", "README.md", "UPDATING.md"):
+                (tmp / name).symlink_to(STICK.parent / name)
+            (tmp / "id.pub").write_text("ssh-ed25519 AAAA test\n")
+            # The first download comes after staging. Stop the build there.
+            bin_dir.mkdir()
+            (bin_dir / "curl").write_text("#!/bin/sh\nexit 1\n")
+            (bin_dir / "curl").chmod(0o755)
+            env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "BASE_ISO": "unused",
+                   "T3OS_USER": "tester", "T3OS_HOME": str(tmp / "keys"), "SSH_KEYS_FILE": str(tmp / "id.pub")}
+            subprocess.run(["bash", "-c", 'umask 077; chmod -R go= "$1/root"; exec "$1/build.sh"', "stage", stick],
+                           env=env, capture_output=True)
+            stage = stick / ".cache/stage/t3os"
+            self.assertTrue((stage / "debs").is_dir(), "the build stopped before the downloads")
+            mode = lambda path: path.stat().st_mode & 0o777
+            guide = stage / "root/usr/local/share/t3os/guide"
+            for path in [stage / "root", *(stage / "root").rglob("*")]:
+                source = stick / "root" / path.relative_to(stage / "root")
+                if not source.exists():  # build.sh adds these from outside root/
+                    source = next(s for s in (STICK / path.name, STICK.parent / "bin" / path.name,
+                                              STICK.parent / path.relative_to(guide) if guide in path.parents else path)
+                                  if s.exists())
+                runs = path.is_dir() or mode(source) & 0o100
+                self.assertEqual(mode(path), 0o755 if runs else 0o644, path)
+            self.assertTrue(mode(stage / "root/usr/local/bin/t3os-doctor") & 0o100)
+            self.assertTrue((guide / "README.md").is_file())
+            self.assertIn("a" * 40, (guide / "VERSION").read_text())
+            self.assertEqual(mode(stage / "ssh_host_ed25519_key"), 0o600)
+            self.assertEqual(mode(stick / ".cache"), 0o700)
+
+
+class StorageTests(unittest.TestCase):
+    """Exercise first-boot allocation with a simulated volume group after swap."""
+
+    def allocate(self, free, existing=""):
+        script = r"""
+set -euo pipefail
+. "$1"
+PATH=/nonexistent  # Never run a real disk tool, even if the installer changes.
+vg=ubuntu-vg-1  # storage() looks it up
+vg_gib() { echo "$remaining"; }
+lvs() { [[ $1 == "$vg/$existing" ]]; }
+lvcreate() {
+    echo "$@"
+    if [[ $3 == t3 ]]; then
+        remaining=$((remaining - ${5%g}))
+        existing=t3
+    fi
+}
+make_data_volumes
+"""
+        result = subprocess.run(
+            ["bash", "-c", script, "storage", STICK / "root/usr/local/lib/t3os/storage.sh"],
+            env={"remaining": str(free), "existing": existing}, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.splitlines()
+
+    HOME = "-y -n home -l 100%FREE ubuntu-vg-1"
+
+    def test_t3_gets_a_quarter_of_the_space_within_limits(self):
+        for free, size in ((64, 32), (256, 64), (1700, 128)):
+            self.assertEqual(self.allocate(free), [f"-y -n t3 -L {size}g ubuntu-vg-1", self.HOME])
+
+    def test_retry_after_reserving_t3_only_adds_home(self):
+        self.assertEqual(self.allocate(192, existing="t3"), [self.HOME])
+        self.assertEqual(self.allocate(0, existing="home"), [])
+
+    def test_small_disk_has_one_volume(self):
+        self.assertEqual(self.allocate(63), [self.HOME])
+
+    def test_swap_is_at_most_an_eighth_of_the_disk(self):
+        script = r"""
+. "$1"
+PATH=/nonexistent
+vg=ubuntu-vg-1
+vg_gib() { echo "$group_gib"; }
+awk() { echo "$ram_gib"; }
+lvs() { return 1; }
+lvcreate() { echo "$@"; }
+blkid() { echo swap; }
+make_swap
+"""
+        for disk, ram, size in ((61, 8, 7), (126, 8, 15), (500, 16, 32), (500, 64, 62), (1800, 64, 64)):
+            with self.subTest(disk=disk, ram=ram):
+                result = subprocess.run(
+                    ["bash", "-c", script, "storage", STICK / "root/usr/local/lib/t3os/storage.sh"],
+                    env={"group_gib": str(disk), "ram_gib": str(ram)}, text=True, capture_output=True)
+                self.assertEqual(result.stdout, f"-y -n swap -L {size}g ubuntu-vg-1\n", result.stderr)
+
+
+class FirstBootTests(unittest.TestCase):
+    def test_every_pc_gets_a_name(self):
+        text = (STICK / "root/usr/local/sbin/t3os-firstboot").read_text()
+        name = "name() {" + text.split("\nname() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        script = "set -euo pipefail\nhostnamectl() { echo $2; }\nsed() { :; }\n" + name.replace("/sys/class/net", "$PWD/net") \
+            .replace("/etc/machine-id", "machine-id").replace("/etc/hosts", "hosts") + "name"
+        for cards, host in ((("enp1s0", "wlp2s0", "enx00aa"), "t3os-0001"), (("wlp2s0", "enx00aa"), "t3os-0002"),
+                            (("eth0", "enx00aa"), "t3os-0003"), (("enx00aa", "lo"), "t3os-0004"), (("lo",), "t3os-cdef")):
+            with self.subTest(cards=cards), tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "machine-id").write_text("0123456789abcdef\n")
+                Path(tmp, "net").mkdir()
+                for number, card in enumerate(("enp1s0", "wlp2s0", "eth0", "enx00aa", "lo"), 1):
+                    if card in cards:
+                        Path(tmp, "net", card).mkdir()
+                        Path(tmp, "net", card, "address").write_text(f"02:00:00:00:00:{number:02}\n")
+                result = subprocess.run(["bash", "-c", script], cwd=tmp, text=True, capture_output=True, env={
+                    "T3OS_HOSTNAME": "", "T3OS_HOSTNAME_PREFIX": "t3os", "T3OS_LOCK_PASSWORD": "0", "PATH": os.environ["PATH"]})
+                self.assertEqual(result.stdout.strip(), host, result.stderr)
+
+    def test_a_blocked_website_stops_only_its_own_step(self):
+        text = (STICK / "root/usr/local/sbin/t3os-firstboot").read_text()
+        steps = text.split("\nfinished=()", 1)[1].split("\n# Use the same tools", 1)[0]
+        script = "set -Eeuo pipefail\nstate=$PWD\nagetty() { :; }\nfinished=()" + \
+            steps.replace("/usr/local/lib/t3os/console", ":") + r"""
+good() { echo fine; }
+blocked() { echo "curl: (6) Could not resolve host: example.com" >&2; false; echo "after the error"; }
+finished=(start)  # the Bash of macOS cannot expand an empty array
+try_step blocked "installing a (slow)"
+try_step good "installing b (slow)"
+echo "finished: ${finished[*]}"
+echo "failed: ${failed[*]}: $(last_line "${failed[0]}")"
+step blocked "installing a"
+echo "after the error"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(["bash", "-c", script], cwd=tmp, text=True, capture_output=True)
+            self.assertTrue(Path(tmp, "good.done").exists())
+            self.assertFalse(Path(tmp, "blocked.done").exists())
+        reason = "curl: (6) Could not resolve host: example.com"
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("after the error", result.stdout)
+        self.assertIn(f"finished: start installing b\nfailed: blocked: {reason}\n", result.stdout, result.stderr)
+        self.assertTrue(result.stdout.endswith(f"t3os: blocked failed, retrying in 20 s: {reason}\n"), result.stdout)
+
+    def test_failed_steps_are_tried_again_for_10_minutes(self):
+        text = (STICK / "root/usr/local/sbin/t3os-firstboot").read_text()
+        start = "\n[[ -e $state/retry ]]"
+        block = start + text.split(start, 1)[1].split("\nfinished=()", 1)[0]
+        script = "set -euo pipefail\nstate=$PWD\nstatus() { echo $1; }\nlast_line() { :; }\nfailed=($names)\n" + block
+        for names, minutes, done in (("claude", 0, False), ("claude", 9, False), ("claude", 11, True), ("", 0, True)):
+            with self.subTest(names=names, minutes=minutes), tempfile.TemporaryDirectory() as tmp:
+                if minutes:
+                    Path(tmp, "retry").touch()
+                    os.utime(Path(tmp, "retry"), (time.time() - minutes * 60,) * 2)
+                result = subprocess.run(["bash", "-c", script], cwd=tmp, text=True, capture_output=True,
+                                        env={"names": names, "PATH": os.environ["PATH"]})
+                self.assertEqual((result.returncode, Path(tmp, "done").exists(), Path(tmp, "retry").exists()),
+                                 (0, True, False) if done else (1, False, True), result.stderr)
+
+
+class DevToolsTests(unittest.TestCase):
+    def test_a_blocked_website_costs_only_its_own_tool(self):
+        stubs = dict.fromkeys("git gh delta lazygit tig rg fd jq btop tmux ffmpeg cloc tokei just hyperfine go vp pnpm npx".split(), "") | {
+            "uname": '[ "$1" = -s ] && echo Linux || echo x86_64',
+            "bun": "mkdir -p ~/.bun/bin; cp $0 ~/.bun/bin/ccusage",
+            "curl": """case "$*" in
+                *fnm*) exit 6 ;;
+                *yt-dlp*) echo half >"$3"; exit 18 ;;
+                *opencode*) echo 'mkdir -p ~/.opencode/bin; echo >~/.opencode/bin/opencode; chmod +x ~/.opencode/bin/opencode' ;;
+            esac"""}
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in stubs.items():
+                Path(tmp, name).write_text(f"#!/bin/sh\n{text}\n")
+                Path(tmp, name).chmod(0o755)
+            for name in ("bash", "cat", "chmod", "cp", "install", "mkdir", "mktemp", "rm"):
+                Path(tmp, name).symlink_to(shutil.which(name))
+            result = subprocess.run(["bash", str(STICK / "install-linux-user.sh")], text=True, capture_output=True,
+                                    env={"HOME": tmp, "PATH": tmp})
+        self.assertEqual(result.returncode, 1)
+        missing = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("  MISS")]
+        self.assertEqual(missing, ["fnm", "yt-dlp"], result.stdout + result.stderr)
