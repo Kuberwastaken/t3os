@@ -173,7 +173,8 @@ Choose one:
   Connect**, and approve the same code. Check your email address in the command.
   Whoever owns that account can control the PC. A free account links 3 machines.
 - **The other two** print a link. In T3 Code, open **Settings → Environments → Add
-  environment** and paste it. The link is a password. Do not share it.
+  environment** and paste it. The link is a password. Do not share it. If you see two
+  links, use the one after `Pairing URL`.
 - **Tailscale** needs MagicDNS and HTTPS certificates. Turn both on at
   <https://login.tailscale.com/admin/dns>. Then open the PC in the
   [admin console](https://login.tailscale.com/admin/machines) and choose **Disable key
