@@ -2,7 +2,8 @@
 # Builds the t3os installer ISO from the Ubuntu 26.04 server ISO.
 #
 #   T3OS_CONFIG=~/.config/t3os/build.env stick/build.sh     build the ISO
-#   stick/build.sh fetch                                    only download the Ubuntu ISO
+#   stick/build.sh fetch                                    only download what it needs: the
+#                                                           Ubuntu ISO and the package layer
 #
 # The settings are environment variables. T3OS_CONFIG names a file of them
 # (KEY=value lines, quotes and comments allowed). No shell expansion.
@@ -30,6 +31,10 @@
 #                                 gets that one key, so `find.sh` can tell a
 #                                 t3os box from other hosts and a reinstall
 #                                 never changes it.
+#   T3OS_LAYER                    The package layer (layer.sh): the packages of t3os,
+#                                 already installed, so first boot downloads much less. A
+#                                 release downloads its own. A file name uses that file instead,
+#                                 and `none` builds without one.
 #
 # Output: stick/.cache/t3os-<version>-<commit>.iso. It holds the Wi-Fi password,
 # the Tailscale key, and the SSH host key, so keep the stick private. .cache/ stays
@@ -71,6 +76,29 @@ check_sha() {
   if command -v shasum >/dev/null; then shasum -a "$1" -c --quiet; else "sha$1sum" -c --quiet; fi
 }
 
+# download <url> <file> <sha256>: goes on where it stopped, also after a dropped or stuck
+# connection. curl's own --retry does not do that. A wrong file stops the build. Fails
+# after 10 tries, or at once when the file is not there.
+download() {
+  local url=$1 file=$2 hash=$3 try code status
+  local part=$file.${hash:0:8}.part # never continue the file of another version
+  for try in 1 2 3 4 5 6 7 8 9 10; do
+    [[ $try == 1 ]] || { echo "build: the download stopped, try $try of 10" >&2; sleep 5; }
+    status=0
+    code=$(curl -fL -C - --connect-timeout 30 --speed-limit 1000 --speed-time 60 -w '%{http_code}' -o "$part" "$url") || status=$?
+    # 416: the server has nothing after the end of our file, so it is complete.
+    if [[ $status == 0 || $code == 416 ]]; then
+      echo "$hash  $part" | check_sha 256 || { rm -f "$part"; fail "$(basename "$file") has the wrong checksum; run again"; }
+      mv "$part" "$file" || return 1
+      rm -f "$file".*part
+      return 0
+    fi
+    [[ $status != 33 ]] || rm -f "$part" # this server can only send it from the start
+    [[ $code != 404 && $status != 23 ]] || return 1 # not there, or the disk is full
+  done
+  return 1
+}
+
 # The Ubuntu ISO, resumable, checked against the hash above, from Ubuntu's signed
 # SHA256SUMS. Ubuntu moves each point release to old-releases after the next ones.
 fetch_iso() {
@@ -88,12 +116,33 @@ fetch_iso() {
   local url=https://releases.ubuntu.com/26.04
   curl -fsSI -o /dev/null "$url/$iso_name" 2>/dev/null || url=https://old-releases.ubuntu.com/releases/26.04
   echo "build: downloading $iso_name (about 3 GB)"
-  curl -fL -C - --retry 5 --retry-delay 5 -o "$base.part" "$url/$iso_name"
-  echo "$iso_sha256  $base.part" | check_sha 256 || { rm -f "$base.part"; fail "$iso_name checksum mismatch; run again"; }
-  mv "$base.part" "$base"
+  download "$url/$iso_name" "$base" "$iso_sha256" || fail "could not download $iso_name; run again to continue"
 }
-if [[ ${1:-} == fetch ]]; then fetch_iso; echo "build: $base is ready"; exit 0; fi
 
+# Sets $layer to the package layer, or to nothing. Only a release has layer.sha256. A layer fits
+# one Ubuntu ISO, so it is not for another BASE_ISO. The layer only saves time, so the build
+# goes on when the download fails. A wrong file stops it.
+layer=
+fetch_layer() {
+  local hash file=$cache/t3os-packages.squashfs
+  if [[ -n ${T3OS_LAYER:-} ]]; then
+    [[ $T3OS_LAYER != none ]] || return 0
+    [[ -f $T3OS_LAYER && -s $T3OS_LAYER ]] || fail "T3OS_LAYER: there is no file $T3OS_LAYER"
+    layer=$T3OS_LAYER
+    return
+  fi
+  [[ -s $here/layer.sha256 && -z ${BASE_ISO:-} ]] || return 0
+  read -r hash _ <"$here/layer.sha256" || true # it fails on a file without a final newline
+  [[ $hash =~ ^[0-9a-f]{64}$ ]] || fail "no SHA-256 in $here/layer.sha256"
+  if [[ ! -s $file ]] || ! echo "$hash  $file" | check_sha 256 >/dev/null 2>&1; then
+    echo "build: downloading the package layer (about 1.2 GB)"
+    download "https://github.com/pingdotgg/t3os/releases/download/v$version/t3os-packages.squashfs" "$file" "$hash" || {
+      echo "build: WARNING: could not download the package layer. The installer works without it, but the PC then downloads all packages at its first start. Run this again to try again" >&2
+      return 0
+    }
+  fi
+  layer=$file
+}
 if [[ -n ${T3OS_CONFIG:-} ]]; then
   # Parse quotes without running shell commands or expanding $ in SSIDs and hashes.
   config=$(python3 - "$T3OS_CONFIG" <<'PY'
@@ -102,7 +151,7 @@ allowed = {
     "GITHUB_USER", "SSH_KEYS_FILE", "T3OS_USER", "T3OS_NAME", "T3OS_HOSTNAME",
     "T3OS_HOSTNAME_PREFIX", "T3OS_TIMEZONE", "T3OS_PASSWORD_HASH", "T3CODE_CHANNEL",
     "WIFI_SSID", "WIFI_PASS_FILE", "WIFI_PASS", "TS_AUTHKEY_FILE", "TS_AUTHKEY",
-    "TS_TAGS", "T3OS_HOME", "EXTRA_CMDLINE", "T3OS_INSTALL_PING", "DO_NOT_TRACK",
+    "TS_TAGS", "T3OS_HOME", "EXTRA_CMDLINE", "T3OS_INSTALL_PING", "DO_NOT_TRACK", "T3OS_LAYER",
 }
 with open(sys.argv[1]) as f:
     for line_no, line in enumerate(f, 1):
@@ -117,7 +166,7 @@ with open(sys.argv[1]) as f:
             sys.exit(f"build: expected a supported KEY=value on config line {line_no}")
         if key in os.environ:
             continue
-        if value and (key.endswith("_FILE") or key == "T3OS_HOME"):
+        if value and (key.endswith("_FILE") or key == "T3OS_HOME" or key == "T3OS_LAYER" and value != "none"):
             if value.startswith(("~/", "$HOME/", "${HOME}/")):
                 value = os.environ["HOME"] + "/" + value.split("/", 1)[1]
             if not os.path.isabs(value):
@@ -129,6 +178,15 @@ PY
     [[ -z $setting ]] || declare "$setting"
   done <<<"$config"
 fi
+# After the settings, because T3OS_LAYER can be one of them.
+if [[ ${1:-} == fetch ]]; then
+  fetch_iso
+  fetch_layer
+  echo "build: $base is ready"
+  [[ -z $layer ]] || echo "build: $layer is ready"
+  exit 0
+fi
+
 # Old settings sometimes escaped dollar signs for Bash. Never install a
 # broken console login silently.
 hash_pattern='^\$6\$(rounds=[0-9]+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$'
@@ -158,6 +216,7 @@ zone=${zone:-UTC}
 [[ -z ${TS_AUTHKEY_FILE:-} ]] || TS_AUTHKEY=$(tr -d '[:space:]' <"$TS_AUTHKEY_FILE")
 
 fetch_iso
+fetch_layer
 # The staging area contains the same credentials as the finished stick.
 mkdir -p "$cache"
 chmod 700 "$cache"
@@ -264,6 +323,7 @@ fi
 # The newest kernel from Ubuntu 26.10 (Linux 7.3), for new drivers such as the
 # MT7902 Wi-Fi. Canonical signs it, so Secure Boot works. late.sh installs it,
 # so a box whose only network is such a card still gets online at first boot.
+# The package layer has this kernel too, so then the stick needs no copy.
 # Keep this until 26.04's HWE-edge kernel reaches 7.3.
 archive=https://archive.ubuntu.com/ubuntu
 # Package index for one suite and component, cached as $cache/<suite>-<component>-Packages.
@@ -281,16 +341,18 @@ fetch() {
   echo "$(field "$1" SHA512)  $file" | check_sha 512
   cp "$file" "$stage/t3os/debs/"
 }
-mkdir -p "$cache/debs" "$stage/t3os/debs"
-# From -updates: the release-day 7.3.0-9 panics when an MT7925 Wi-Fi card resets.
-packages stonking-updates main
-# The image, its modules, and every linux-main-modules-* package (zfs,
-# v4l2loopback, ...), which the modules package depends on.
-kernel=$(field linux-image-generic Depends | tr ',' '\n' |
-  grep -oE 'linux-(image|modules|main-modules-[a-z0-9]+)-[0-9][^ ]*')
-for pkg in $kernel; do fetch "$pkg"; done
-[[ $kernel == *linux-image-* && $kernel == *linux-modules-* ]] ||
-  { echo "build: no kernel image or modules in linux-image-generic" >&2; exit 1; }
+if [[ -z $layer ]]; then
+  mkdir -p "$cache/debs" "$stage/t3os/debs"
+  # From -updates: the release-day 7.3.0-9 panics when an MT7925 Wi-Fi card resets.
+  packages stonking-updates main
+  # The image, its modules, and every linux-main-modules-* package (zfs,
+  # v4l2loopback, ...), which the modules package depends on.
+  kernel=$(field linux-image-generic Depends | tr ',' '\n' |
+    grep -oE 'linux-(image|modules|main-modules-[a-z0-9]+)-[0-9][^ ]*')
+  for pkg in $kernel; do fetch "$pkg"; done
+  [[ $kernel == *linux-image-* && $kernel == *linux-modules-* ]] ||
+    fail "no kernel image or modules in linux-image-generic"
+fi
 
 # The menu starts the install by itself only when the internal disks are empty.
 title=${release/ (/, }
@@ -299,14 +361,34 @@ import sys
 print(open(sys.argv[1]).read().replace("@EXTRA_CMDLINE@", sys.argv[2]).replace("@RELEASE@", sys.argv[3]), end="")
 PY
 
-# Keep one ISO, so flash.sh cannot write an old one. Each is 3 GB and has secrets.
+maps=(-map "$stage/autoinstall.yaml" /autoinstall.yaml
+  -map "$stage/t3os" /t3os
+  -map "$stage/grub.cfg" /boot/grub/grub.cfg)
+# Ubuntu's installer copies the layers in the name of this file, one on top of the other:
+# ubuntu-server-minimal, ubuntu-server, and then ours.
+if [[ -n $layer ]]; then
+  echo "build: package layer: $layer"
+  xorriso -osirrox on -indev "$base" -extract /casper/install-sources.yaml "$stage/ubuntu-sources.yaml"
+  python3 - "$stage/ubuntu-sources.yaml" >"$stage/install-sources.yaml" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+old, new = "path: ubuntu-server-minimal.ubuntu-server.squashfs\n", "path: ubuntu-server-minimal.ubuntu-server.t3os.squashfs\n"
+if text.count(old) != 1:
+    sys.exit("build: this Ubuntu ISO does not have the layers that the package layer needs")
+print(text.replace(old, new), end="")
+PY
+  maps+=(-map "$layer" /casper/ubuntu-server-minimal.ubuntu-server.t3os.squashfs
+    -map "$stage/install-sources.yaml" /casper/install-sources.yaml)
+else
+  echo "build: no package layer: the PC downloads all packages at its first start"
+fi
+
+# Keep one ISO, so flash.sh cannot write an old one. Each is 3 to 4 GB and has secrets.
 [[ -n ${OUT_ISO:-} ]] || rm -f "$cache"/t3os*.iso
 rm -f "$out"
 umask 077
 xorriso -indev "$base" -outdev "$out" \
-  -map "$stage/autoinstall.yaml" /autoinstall.yaml \
-  -map "$stage/t3os" /t3os \
-  -map "$stage/grub.cfg" /boot/grub/grub.cfg \
+  "${maps[@]}" \
   -boot_image any replay
 
 # What leaves this computer. The rest, such as the Codex login, is in the plan of
