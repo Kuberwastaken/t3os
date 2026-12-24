@@ -1,4 +1,5 @@
 """Run setup scripts with simulated disks, network and services."""
+import os
 import re
 import shlex
 import subprocess
@@ -23,8 +24,8 @@ tee() { read -r line; echo "$line" >"$1"; }
 lsblk() {
     case "$2" in
       TRAN,TYPE*)
-        if [[ $scenario == changed && -z $mounted ]]; then echo "usb disk xyz"
-        else echo "usb disk abc"; fi ;;
+        if [[ $scenario == changed && -z $mounted ]]; then echo "usb disk Other 16G"
+        else echo "usb disk USB 16G"; fi ;;
       MODEL,SIZE) echo "USB          16G" ;;
       NAME,SIZE,LABEL*) echo "test 16G PHOTOS" ;;
       NAME,TYPE,MOUNTPOINTS)
@@ -68,6 +69,20 @@ PATH=/nonexistent
                 result = self.flash(case)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("python3", result.stdout)
+
+    def test_the_status_file_follows_the_write_and_the_check(self):
+        text = (STICK / "flash.sh").read_text()
+        progress = text[text.index("progress() {"):text.index("\n}\n", text.index("progress() {")) + 3]
+        # What dd prints on Linux and on macOS, with half of 4.1 GB done, and then all of it.
+        linux = "\r2050000000 bytes (2.1 GB, 1.9 GiB) copied, 1 s, 41 MB/s", "\n19+1 records in\n4100000000 bytes (4.1 GB) copied, 2 s"
+        macos = "  2050000000 bytes (2.1 GB, 1.9 GiB) transferred 1.0s, 41 MB/s\r", "\n19+1 records out\n4100000000 bytes transferred in 2.0 secs"
+        for half, full in (linux, macos):
+            for said, last in ((half, "writing: 50% of 4.1 GB"), (half + full, "writing: 100% of 4.1 GB"),
+                               (half + full + "\nt3os: checking\n" + half, "checking: 50% of 4.1 GB")):
+                with self.subTest(said=said), tempfile.TemporaryDirectory() as tmp:
+                    subprocess.run(["bash", "-c", f"set -euo pipefail\nstatus={tmp}/status\n{progress}progress 4100000000"],
+                                   input=said, text=True, check=True, capture_output=True)
+                    self.assertEqual(Path(tmp, "status").read_text(), last + "\n")
 
     def test_finds_the_iso_that_build_made(self):
         result = self.flash("ok", built=True)
@@ -177,6 +192,86 @@ class SecretTests(unittest.TestCase):
                 self.assertEqual(file.read_text() if file.exists() else None, saved)
                 self.assertEqual(result.returncode == 0, saved is not None)
                 self.assertNotIn("example.com", result.stdout + result.stderr)
+
+
+class WaitTests(unittest.TestCase):
+    """wait.sh against a PC that is a list of answers, one for each try."""
+
+    def wait(self, *answers, args=("box", "-i", "key")):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for number, answer in enumerate(answers):
+                (tmp / f"answer{number}").write_text(answer)
+            mocks = """
+cd "$TMP"
+dirname() { echo "$TMP"; }
+sleep() { ((SECONDS += 200)); }
+"""
+            (tmp / "ssh").write_text("""#!/bin/bash
+[[ " $* " == *" -i key "* || $NO_KEY ]] || exit 1
+address=${*: -2:1}
+n=$(cat n 2>/dev/null || echo 0)
+[[ -s answer$n ]] || { echo $((n + 1)) >n; exit 255; }
+[[ $address == "sam@$(sed -n 1p "answer$n")" ]] || exit 255
+echo $((n + 1)) >n
+sed 1d "answer$n"
+""")
+            (tmp / "ssh").chmod(0o755)
+            (tmp / "find.sh").write_text('#!/bin/bash\nsed -n "1s/$/ lan/p" "$TMP/answer$(cat "$TMP/n" 2>/dev/null || echo 0)"\n')
+            (tmp / "find.sh").chmod(0o755)
+            script = mocks + (STICK / "wait.sh").read_text()
+            return subprocess.run(["bash", "-c", script, "wait", "sam", "build-1", *args],
+                                  env={"NO_KEY": "" if "key" in args else "1", "TMP": str(tmp), "HOME": str(tmp), "PATH": f"{tmp}:{os.environ['PATH']}"}, capture_output=True, text=True)
+
+    def test_it_follows_the_steps_and_a_new_address_until_the_last_restart(self):
+        result = self.wait("192.0.2.5\nbuild-1\nt3os\nfirst boot pending\n", "192.0.2.5\nbuild-1\nbox\ninstalling packages\n",
+                           "192.0.2.5\nbuild-1\nbox\nready: ssh sam@box\n", "", "", "",
+                           "192.0.2.9\nbuild-1\nbox\nready: ssh sam@box\n", "192.0.2.9\nbuild-1\nbox\nready: ssh sam@box\nrestarted\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        said = [line.split("min  ")[-1] for line in result.stdout.splitlines()]
+        for text in ("installing packages", "ready: ssh sam@box"):
+            self.assertEqual(said.count(text), 1, said)
+        self.assertEqual(said[-1], "ready: 192.0.2.9")
+
+    def test_it_says_when_something_is_missing(self):
+        for step, code in (("ready: ssh sam@box (no Tailscale key on the stick: local network only)", 0),
+                           ("ready: ssh sam@box (Tailscale not joined: invalid key)", 2), ("", 2),
+                           ("dev tools incomplete (see tools.log): ssh sam@box", 2), ("installing Codex", 2)):
+            with self.subTest(step=step):
+                answer = f"192.0.2.5\nbuild-1\nbox\n{step}\nrestarted\n"
+                result = self.wait(answer, answer)
+                self.assertEqual(result.returncode, code, result.stdout)
+                self.assertIn(step, result.stdout.splitlines()[-2])
+                self.assertEqual(result.stdout.splitlines()[-1], "ready: 192.0.2.5")
+
+    def test_the_name_and_the_ssh_options_can_be_left_out(self):
+        for args in ((), ("box",), ("-i", "key"), ("", "-i", "key")):
+            with self.subTest(args=args):
+                result = self.wait("192.0.2.5\nbuild-1\nbox\ninstalling\n", *["192.0.2.5\nbuild-1\nbox\nready: x\nrestarted\n"] * 2, args=args)
+                self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout + result.stderr)
+
+    def test_without_a_name_it_does_not_take_a_pc_that_was_ready_before(self):
+        old, new = "192.0.2.5\nbuild-1\nbox-1\nready: x\nrestarted\n", "192.0.2.9\nbuild-1\nbox-2\nready: x\nrestarted\n"
+        result = self.wait(old, old, new.replace("restarted\n", ""), new, args=("-i", "key"))
+        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
+
+    def test_it_leaves_a_pc_that_gets_another_name(self):
+        # Two PCs from one stick. The first one found is not the one that we wait for.
+        first, second = "192.0.2.5\nbuild-1\n", "192.0.2.9\nbuild-1\nbox\nready: x\nrestarted\n"
+        # Without a name, it stays with the first one that it sees, also when another PC gets the address.
+        result = self.wait(first + "box\ninstalling\n", first + "box\ninstalling\n", *[first + "other\nready\nrestarted\n"] * 4,
+                           second, second, args=("-i", "key"))
+        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
+        result = self.wait(first + "t3os\nfirst boot pending\n", *[first + "other\nready\nrestarted\n"] * 4, second, second)
+        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
+
+    def test_it_does_not_take_another_pc(self):
+        for answer in ("192.0.2.5\nbuild-0\nbox\nready: x\nrestarted\n", "192.0.2.5\nbuild-1\nother\nready\nrestarted\n",
+                       "192.0.2.5\nbuild-1\nt3os\nready: x\nrestarted\n"):
+            with self.subTest(answer=answer):
+                result = self.wait(*[answer] * 40)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("192.0.2.5", result.stdout)
 
 
 class DesktopTests(unittest.TestCase):
