@@ -163,6 +163,29 @@ class SpaceDaemonTests(unittest.TestCase):
         self.assertEqual((self.by_key / "other").read_text().strip(), self.space.display(other))
         spaces.destroy(other)
 
+    def test_failed_restore_removes_the_stale_mapping_and_finishes_teardown(self):
+        spaces = self.space.Spaces()
+        old, new = spaces.create("Claude", "session"), spaces.create("Claude", "session")
+        with mock.patch.object(self.space.os, "replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+            spaces.destroy(new)
+        self.assertEqual(spaces.live, {old: "Claude"})
+        self.assertEqual(spaces.keys, {old: "session"})
+        self.assertEqual(list(self.by_key.iterdir()), [])
+        self.mocks["sweep"].assert_called_once_with(new, "session")
+        self.mocks["subprocess"].run.assert_any_call(
+            ["systemctl", "--user", "stop", f"t3os-space-{new}.slice"], capture_output=True)
+        self.assertEqual(spaces.create("Codex", "other"), new)
+
+    def test_an_undeletable_mapping_blocks_reuse_until_replaced(self):
+        spaces = self.space.Spaces()
+        n = spaces.create("Claude", "session")
+        with mock.patch.object(self.space.os, "remove", side_effect=PermissionError()), redirect_stderr(io.StringIO()):
+            spaces.destroy(n)
+        self.assertEqual(spaces.live, {})
+        self.assertNotEqual(spaces.create("Codex", "other"), n)
+        spaces.create("Claude", "session")
+        self.assertEqual(spaces.create("Codex", "another"), n)
+
     def test_the_daemon_starts_after_a_power_cut_and_forgets_only_its_old_screens(self):
         self.by_key.mkdir()
         (self.by_key / "cut").touch()  # the power went before the text was on the disk

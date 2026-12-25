@@ -225,11 +225,12 @@ class Spaces:
     def __init__(self) -> None:
         self.live: dict[int, str] = {}  # n -> label
         self.keys: dict[int, str] = {}  # n -> agent session key
+        self.stale: dict[str, int] = {}  # session files we could not remove
         self.lock = threading.Lock()
 
     def create(self, label: str, key: str = "") -> int:
         with self.lock:
-            n = next((n for n in range(1, MAX + 1) if n not in self.live
+            n = next((n for n in range(1, MAX + 1) if n not in self.live and n not in self.stale.values()
                       and not os.path.exists(f"/tmp/.X11-unix/X{100 + n}")), None)
             if n is None:
                 raise RuntimeError(f"all {MAX} spaces are in use")
@@ -269,6 +270,26 @@ class Spaces:
         with open(f"{BY_KEY}/.{key}", "w") as f:
             f.write(display(n) + "\n")
         os.replace(f"{BY_KEY}/.{key}", f"{BY_KEY}/{key}")
+        self.stale.pop(key, None)
+
+    def unpublish(self, key: str, n: int, previous: int | None) -> None:
+        """Restore the previous screen or leave new shells headless. Caller holds the lock."""
+        if previous is not None:
+            try:
+                self.publish(key, previous)
+                return
+            except OSError as error:
+                print(f"Could not restore {display(previous)}: {error}", file=sys.stderr)
+                with contextlib.suppress(OSError):
+                    os.remove(f"{BY_KEY}/.{key}")
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(f"{BY_KEY}/{key}")
+            self.stale.pop(key, None)
+        except OSError as error:
+            # Stop the screen anyway, but never give its number to another session.
+            self.stale.setdefault(key, n)
+            print(f"Could not remove screen mapping: {error}", file=sys.stderr)
 
     def destroy(self, n: int) -> None:
         with self.lock:
@@ -278,11 +299,7 @@ class Spaces:
                 screens = [i for i, k in self.keys.items() if k == key]
                 del self.keys[n]
                 if screens[-1] == n:
-                    if len(screens) > 1:
-                        self.publish(key, screens[-2])
-                    else:
-                        with contextlib.suppress(FileNotFoundError):
-                            os.remove(f"{BY_KEY}/{key}")
+                    self.unpublish(key, n, screens[-2] if len(screens) > 1 else None)
         # Before the X server and before n is free, so a new space never gets them.
         sweep(n, key)
         subprocess.run(["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)
