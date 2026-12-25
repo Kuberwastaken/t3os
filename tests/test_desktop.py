@@ -126,9 +126,24 @@ class SpaceDaemonTests(unittest.TestCase):
         self.by_key = self.home / "by-key"
         mocks = mock.patch.multiple(space, DIR=tmp.name, SOCK=f"{tmp.name}/ctl.sock", BY_KEY=str(self.by_key),
                                     HOME=tmp.name, sweep=mock.DEFAULT, in_space=mock.DEFAULT, subprocess=mock.DEFAULT,
-                                    time=mock.DEFAULT, keep_awake=mock.DEFAULT)
+                                    time=mock.DEFAULT, keep_awake=mock.DEFAULT, socket=mock.DEFAULT)
         self.mocks = mocks.start()
         self.addCleanup(mocks.stop)
+        self.connect = self.mocks["socket"].socket.return_value.__enter__.return_value.connect_ex
+        self.connect.return_value = 0
+
+    def test_a_screen_that_never_listens_is_not_published(self):
+        spaces = self.space.Spaces()
+        self.connect.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "Xvnc"):
+            spaces.create("Claude", "session")
+        self.assertEqual(spaces.live, {})
+        self.assertFalse((self.by_key / "session").exists())
+        self.mocks["in_space"].assert_called_once()
+        self.connect.side_effect = [1, 0]
+        n = spaces.create("Claude", "session")
+        self.assertEqual((self.by_key / "session").read_text().strip(), self.space.display(n))
+        spaces.destroy(n)
 
     def test_a_screen_that_fails_to_start_frees_its_number(self):
         spaces = self.space.Spaces()

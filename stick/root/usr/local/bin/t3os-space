@@ -249,10 +249,15 @@ class Spaces:
                  "-PasswordFile", f"{HOME}/.config/t3os/vncpasswd", "-AlwaysShared",
                  "-desktop", f"{os.uname().nodename} space {n}",
                  *(["-rendernode", gpu[0]] if gpu else []))
+        # Xvnc can exit after systemd-run succeeds, leaving a socket file behind.
         for _ in range(100):
-            if os.path.exists(f"/tmp/.X11-unix/X{100 + n}"):
-                break
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.setblocking(False)
+                if probe.connect_ex(f"/tmp/.X11-unix/X{100 + n}") == 0:
+                    break
             time.sleep(0.1)
+        else:
+            raise RuntimeError(f"Xvnc did not listen on {display(n)} within 10 seconds")
         threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()
         in_space(n, "openbox", "--config-file", "/etc/xdg/t3os/openbox-rc.xml")
         in_space(n, "/usr/local/lib/t3os/panel", "agent")
