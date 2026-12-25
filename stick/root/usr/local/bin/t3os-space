@@ -259,18 +259,30 @@ class Spaces:
         subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port(n)), f"tcp://localhost:{port(n)}"],
                        capture_output=True)
         if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
-            self.keys[n] = key
-            os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
-            with open(f"{BY_KEY}/.{key}", "w") as f:
-                f.write(display(n) + "\n")
-            os.replace(f"{BY_KEY}/.{key}", f"{BY_KEY}/{key}")
+            with self.lock:
+                self.publish(key, n)
+                self.keys[n] = key
+
+    def publish(self, key: str, n: int) -> None:
+        """Point new shells at screen n. Caller holds the lock."""
+        os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
+        with open(f"{BY_KEY}/.{key}", "w") as f:
+            f.write(display(n) + "\n")
+        os.replace(f"{BY_KEY}/.{key}", f"{BY_KEY}/{key}")
 
     def destroy(self, n: int) -> None:
-        # New shell commands of the session stop using the screen. A newer screen
-        # of the same session keeps the file.
-        key = self.keys.pop(n, "")
-        if key and key not in self.keys.values() and os.path.exists(f"{BY_KEY}/{key}"):
-            os.remove(f"{BY_KEY}/{key}")
+        with self.lock:
+            key = self.keys.get(n, "")
+            if key:
+                # Publication order matters: a newer screen can reuse a lower number.
+                screens = [i for i, k in self.keys.items() if k == key]
+                del self.keys[n]
+                if screens[-1] == n:
+                    if len(screens) > 1:
+                        self.publish(key, screens[-2])
+                    else:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.remove(f"{BY_KEY}/{key}")
         # Before the X server and before n is free, so a new space never gets them.
         sweep(n, key)
         subprocess.run(["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)

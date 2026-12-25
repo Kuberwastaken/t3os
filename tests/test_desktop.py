@@ -146,6 +146,23 @@ class SpaceDaemonTests(unittest.TestCase):
         spaces.destroy(new)
         self.assertEqual(list(self.by_key.iterdir()), [])
 
+    def test_closing_the_newest_screen_restores_the_previous_one_of_the_same_session(self):
+        spaces = self.space.Spaces()
+        first = spaces.create("Claude", "session")
+        second = spaces.create("Claude", "session")
+        spaces.destroy(first)
+        previous = spaces.create("Claude", "session")  # reuses the lower number
+        newest = spaces.create("Claude", "session")
+        other = spaces.create("Codex", "other")
+        spaces.destroy(newest)
+        self.assertEqual((self.by_key / "session").read_text().strip(), self.space.display(previous))
+        spaces.destroy(previous)
+        self.assertEqual((self.by_key / "session").read_text().strip(), self.space.display(second))
+        spaces.destroy(second)
+        self.assertFalse((self.by_key / "session").exists())
+        self.assertEqual((self.by_key / "other").read_text().strip(), self.space.display(other))
+        spaces.destroy(other)
+
     def test_the_daemon_starts_after_a_power_cut_and_forgets_only_its_old_screens(self):
         self.by_key.mkdir()
         (self.by_key / "cut").touch()  # the power went before the text was on the disk
